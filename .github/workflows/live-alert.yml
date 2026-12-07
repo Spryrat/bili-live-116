@@ -1,0 +1,120 @@
+name: Bilibili live alert
+on:
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      bark_test:
+        description: Send one test notification to the configured iPhone
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: bili-live-116
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Check room and notify
+        env:
+          BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
+          BARK_TEST: ${{ inputs.bark_test }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          from pathlib import Path
+          import urllib.error
+          import urllib.request
+
+          ROOM_URL = 'https://live.bilibili.com/116'
+          API = 'https://api.live.bilibili.com/room/v1/Room/'
+          KEY = os.environ.get('BARK_DEVICE_KEY', '').strip()
+          STATE = Path('last-notified.txt')
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect)
+
+          def query_room():
+              for path in ('get_info?room_id=116', 'room_init?id=116'):
+                  request = urllib.request.Request(API + path, headers={
+                      'User-Agent': 'Mozilla/5.0', 'Referer': ROOM_URL, 'Accept': 'application/json',
+                  })
+                  try:
+                      with opener.open(request, timeout=8) as reply:
+                          result = json.load(reply)
+                      room = result.get('data') or {}
+                      status = room.get('live_status')
+                      if (result.get('code') != 0 or room.get('room_id') != 45104
+                              or room.get('uid') != 374377 or status not in (0, 1, 2)):
+                          raise ValueError('Unexpected Bilibili room data')
+                      if status != 1:
+                          return None
+                      value = room['live_time']
+                      if isinstance(value, str):
+                          value = int(dt.datetime.strptime(value, '%Y-%m-%d %H:%M:%S')
+                                      .replace(tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp())
+                      if not isinstance(value, int) or not 0 < value <= dt.datetime.now().timestamp() + 60:
+                          raise ValueError('Invalid start time')
+                      return value, str(room.get('title') or '点击进入直播间')[:100]
+                  except urllib.error.HTTPError as error:
+                      print(f'{path}: HTTP {error.code}')
+                  except (OSError, KeyError, TypeError, ValueError) as error:
+                      print(f'{path}: {type(error).__name__}')
+              raise SystemExit('Neither Bilibili endpoint returned a usable response.')
+
+          def notify(title, body):
+              request = urllib.request.Request('https://api.day.app/push', method='POST',
+                  headers={'Content-Type': 'application/json'}, data=json.dumps({
+                      'device_key': KEY, 'title': title, 'body': body,
+                      'group': '泪腺战士直播', 'url': ROOM_URL,
+                  }).encode())
+              try:
+                  with opener.open(request, timeout=10) as reply:
+                      acknowledged = json.load(reply).get('code') == 200
+              except Exception:
+                  acknowledged = False
+              if not acknowledged:
+                  raise SystemExit('Bark did not confirm the push. The next check can retry if still live.')
+              print('Bark accepted the notification.')
+
+          if os.environ.get('BARK_TEST') == 'true':
+              if not KEY:
+                  raise SystemExit('Set the BARK_DEVICE_KEY Actions secret first.')
+              notify('泪腺战士直播提醒测试', '收到这条消息就说明 GitHub 到 iPhone 的推送已打通。')
+          else:
+              room = query_room()
+              if room is None:
+                  print('Room 116 is offline or showing a replay.')
+              elif not KEY:
+                  print('Room 116 is live. BARK_DEVICE_KEY is not configured.')
+              else:
+                  started, title = room
+                  previous = int(STATE.read_text().strip()) if STATE.exists() else 0
+                  if started > previous:
+                      notify('泪腺战士开播了', title)
+                      STATE.write_text(f'{started}\n')
+                  else:
+                      print('This broadcast has already been notified.')
+          PY
+      - name: Save the last notified start time
+        run: |
+          if [ -z "$(git status --porcelain -- last-notified.txt)" ]; then exit 0; fi
+          git add -- last-notified.txt
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Save last notified broadcast'
+          for delay in 0 2 5; do
+            sleep "$delay"
+            if git pull --rebase origin main && git push origin HEAD:main; then exit 0; fi
+          done
+          exit 1
