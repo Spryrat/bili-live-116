@@ -1,0 +1,112 @@
+name: Weibo update alert
+on:
+  schedule:
+    - cron: '4-59/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      bark_test:
+        description: Send one Weibo test notification
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: weibo-alert-1789152110
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Check Weibo and notify
+        env:
+          BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
+          BARK_TEST: ${{ inputs.bark_test }}
+        run: |
+          python3 - <<'PY'
+          import html
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import time
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+          ACCOUNT = '泪腺战士'
+          PROFILE = 'https://www.sina.cn/media/1789152110'
+          STATE = Path('last-weibo-1789152110.txt')
+          KEY = os.environ.get('BARK_DEVICE_KEY', '').strip()
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          client = build_opener(NoRedirect)
+
+          def load_posts():
+              request = Request(PROFILE, headers={'User-Agent': 'Mozilla/5.0'})
+              with client.open(request, timeout=12) as response:
+                  page = response.read(2_000_000).decode('utf-8')
+              posts = {}
+              pattern = r'href="/news/detail/(\d+)\.html">\s*<article class="post">(.*?)</article>'
+              for mid, card in re.findall(pattern, page, re.S):
+                  if f'<div class="uname">{ACCOUNT}</div>' not in card:
+                      continue
+                  match = re.search(r'<div class="post-text">(.*?)</div>', card, re.S)
+                  text = html.unescape(re.sub(r'<[^>]+>', '', match[1])) if match else ''
+                  posts[int(mid)] = ' '.join(text.split())[:140] or '点击查看微博'
+              if not posts:
+                  raise SystemExit('No matching posts on the public Sina profile. State preserved.')
+              print(f'Read {len(posts)} matching public posts.')
+              return posts
+
+          def notify(title, body, url):
+              payload = json.dumps({'device_key': KEY, 'title': title, 'body': body,
+                                    'group': '泪腺战士微博', 'url': url}).encode()
+              request = Request('https://api.day.app/push', data=payload, method='POST',
+                                headers={'Content-Type': 'application/json'})
+              try:
+                  with client.open(request, timeout=10) as response:
+                      accepted = json.load(response).get('code') == 200
+              except Exception:
+                  accepted = False
+              if not accepted:
+                  raise SystemExit('Bark did not confirm. The next run can retry this post.')
+              print('Bark accepted the notification.')
+
+          def save(mid):
+              STATE.write_text(f'{mid}\n')
+              subprocess.run(['git', 'add', '--', str(STATE)], check=True)
+              subprocess.run(['git', '-c', 'user.name=github-actions[bot]', '-c',
+                              'user.email=41898282+github-actions[bot]@users.noreply.github.com',
+                              'commit', '-m', 'Record Weibo notification checkpoint'], check=True)
+              for delay in (0, 2, 5):
+                  time.sleep(delay)
+                  if subprocess.run(['git', 'pull', '--rebase', 'origin', 'main']).returncode == 0:
+                      if subprocess.run(['git', 'push', 'origin', 'HEAD:main']).returncode == 0:
+                          return
+              raise SystemExit('Could not save the Weibo checkpoint.')
+
+          if not KEY:
+              raise SystemExit('BARK_DEVICE_KEY is missing.')
+          posts = load_posts()
+          if os.environ.get('BARK_TEST') == 'true':
+              notify('泪腺战士微博提醒测试', '收到这条消息就说明微博提醒可以推送到你的 iPhone。',
+                     f'https://m.weibo.cn/detail/{max(posts)}')
+          elif not STATE.exists():
+              save(max(posts))
+              print('Initial checkpoint saved. No historical posts sent.')
+          else:
+              previous = int(STATE.read_text().strip())
+              pending = [mid for mid in sorted(posts) if mid > previous]
+              for mid in pending[:5]:
+                  notify('泪腺战士发微博了', posts[mid], f'https://m.weibo.cn/detail/{mid}')
+                  save(mid)
+              if not pending:
+                  print('No new public posts.')
+          PY
